@@ -117,7 +117,7 @@ struct EvaluationSummary {
 // the result is a total order independent of any container iteration order.
 // Evaluating the same state at the same instant twice produces byte-identical
 // results, which digest() exposes as a 64-bit value.
-class EvaluationResult {
+class TZM_CLASS_API EvaluationResult {
  public:
   EvaluationId id() const noexcept { return id_; }
   Timestamp evaluated_at() const noexcept { return evaluated_at_; }

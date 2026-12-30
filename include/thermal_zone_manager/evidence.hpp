@@ -66,7 +66,7 @@ TZM_API bool is_usable(EvidenceFreshness freshness);
 // generations it was produced against, the control-plane epoch of its
 // publisher, and the publisher's process incarnation. All four are checked at
 // ingest; a mismatch is a refusal, not a downgrade.
-struct TemperatureObservation {
+struct TZM_CLASS_API TemperatureObservation {
   ZoneId zone;
   ZoneGeneration zone_generation;
   EvidenceGeneration evidence_generation;

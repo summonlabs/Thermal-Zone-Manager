@@ -120,7 +120,7 @@ TZM_API std::string to_string(PolicyGeneration value);
 // present are distinct; a present value is non-empty, at most max_length
 // bytes, valid UTF-8, free of control characters, and free of leading or
 // trailing whitespace.
-class BoundedText {
+class TZM_CLASS_API BoundedText {
  public:
   BoundedText() = default;
 
@@ -146,7 +146,7 @@ class BoundedText {
 };
 
 // The operator or subsystem that requested a mutation.
-class ActorId {
+class TZM_CLASS_API ActorId {
  public:
   ActorId() = default;
   static Result<ActorId> create(std::string_view text);
@@ -163,7 +163,7 @@ class ActorId {
 
 // The external system that produced an observation. Provenance is recorded,
 // never inferred.
-class SourceId {
+class TZM_CLASS_API SourceId {
  public:
   SourceId() = default;
   static Result<SourceId> create(std::string_view text);
@@ -180,7 +180,7 @@ class SourceId {
 };
 
 // Stable operator-facing zone name, unique within a configuration.
-class ZoneName {
+class TZM_CLASS_API ZoneName {
  public:
   ZoneName() = default;
   static Result<ZoneName> create(std::string_view text);

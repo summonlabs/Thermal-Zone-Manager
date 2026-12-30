@@ -398,7 +398,7 @@ Result<Configuration> decode_configuration(ByteReader& reader) {
   if (!coupling.ok()) {
     return coupling.error();
   }
-  return Configuration::create(std::move(zones), std::move(coupling.value()), policy,
+  return Configuration::restore(std::move(zones), std::move(coupling.value()), policy,
                                ConfigurationGeneration::from_value(generation.value()),
                                EvidenceGeneration::from_value(evidence_generation.value()));
 }

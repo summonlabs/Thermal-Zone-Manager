@@ -18,6 +18,7 @@
 
 #include "thermal_zone_manager/coupling.hpp"
 #include "thermal_zone_manager/errors.hpp"
+#include "thermal_zone_manager/evidence.hpp"
 #include "thermal_zone_manager/policy.hpp"
 #include "thermal_zone_manager/zone.hpp"
 
@@ -29,7 +30,11 @@
 namespace thermal_zone_manager {
 namespace detail {
 
-// Phase 2: structural validity.
+// Phase 2: structural validity. The declaration alone: a zone that is still to
+// be given its generation by the engine is judged by this one.
+Status validate_zone_declaration(const ZoneConfiguration& zone);
+
+// Phase 2: the same for a zone that must already carry its generation.
 Status validate_zone_structural(const ZoneConfiguration& zone);
 
 // Phase 5: numeric domain of one zone.
@@ -38,8 +43,19 @@ Status validate_zone_numeric(const ZoneConfiguration& zone);
 // Phase 6: identity of one zone, ignoring duplicates.
 Status validate_zone_identity(const ZoneConfiguration& zone);
 
-// Phase 5: numeric domain of a coupling edge, coefficient range only.
+// Phase 5: numeric domain of the coupling: the range of every coefficient and
+// the outgoing and incoming budgets.
 Status validate_coupling_numeric(const std::vector<CouplingEdge>& edges);
+
+// Phase 6: identity of a whole declaration, duplicates included.
+Status validate_identities(const std::vector<ZoneConfiguration>& zones);
+
+// The phases of one observation, in their documented order.
+Status validate_observation_structural(const TemperatureObservation& observation);  // 2
+Status validate_observation_epoch(const TemperatureObservation& observation);       // 3
+Status validate_observation_numeric(const TemperatureObservation& observation);     // 5
+Status validate_observation_identity(const TemperatureObservation& observation);    // 6
+Status validate_observation_sequence(const TemperatureObservation& observation);    // 8
 
 }  // namespace detail
 }  // namespace thermal_zone_manager

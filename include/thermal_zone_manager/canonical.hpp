@@ -39,7 +39,7 @@ namespace thermal_zone_manager {
 // that differ in any encoded field have different canonical bytes. That is
 // what makes the byte-for-byte determinism claims in this repository testable.
 
-class ByteWriter {
+class TZM_CLASS_API ByteWriter {
  public:
   ByteWriter() = default;
 
@@ -76,7 +76,7 @@ class ByteWriter {
   bool overflowed_ = false;
 };
 
-class ByteReader {
+class TZM_CLASS_API ByteReader {
  public:
   explicit ByteReader(std::span<const std::byte> bytes) : bytes_(bytes) {}
 

@@ -149,7 +149,7 @@ TZM_API bool is_transient(ErrorCode code);
 
 // A refusal. Carries the primary machine-readable code, a human-readable
 // explanation, and ordered key/value context that never replaces the code.
-class Error {
+class TZM_CLASS_API Error {
  public:
   Error() = default;
   Error(ErrorCode code, std::string message);

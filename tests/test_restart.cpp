@@ -26,13 +26,6 @@ using namespace thermal_zone_manager;
 
 namespace {
 
-std::vector<tzm_test::ZoneSpec> one_zone() {
-  tzm_test::ZoneSpec spec;
-  spec.id = 1;
-  spec.name = "rack-a";
-  return {spec};
-}
-
 // Runs one child to completion and returns its exit code.
 unsigned long run_child(const std::vector<std::string>& arguments) {
   Result<tzm_test::ChildProcess> child = tzm_test::spawn_child(arguments);

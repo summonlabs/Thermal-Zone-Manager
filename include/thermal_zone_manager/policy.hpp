@@ -25,7 +25,7 @@ namespace thermal_zone_manager {
 
 // Declared evaluation policy. Policy is configuration: it is versioned by its
 // own generation so a decision can be tied to the policy that produced it.
-struct ThermalPolicy {
+struct TZM_CLASS_API ThermalPolicy {
   PolicyGeneration generation;
 
   // Number of coupling passes evaluated. The value is fixed before evaluation
@@ -33,8 +33,8 @@ struct ThermalPolicy {
   //
   // One pass is the closed-form first-order answer and is always available.
   // More than one pass refines the series and additionally requires a
-  // contractive graph; a non-contractive graph with hops > 1 is refused with
-  // CouplingNotContractive rather than evaluated approximately.
+  // contractive graph. On a non-contractive graph the refinement is refused:
+  // the first-order answer is used and the result says so.
   std::uint32_t coupling_hops = 1;
 
   // Consecutive usable observations at or below the release threshold that are

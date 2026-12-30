@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <vector>
 
 #include "thermal_zone_manager/limits.hpp"
@@ -43,6 +44,32 @@ Status validate_coupling_numeric(const std::vector<CouplingEdge>& edges) {
           .with("max", static_cast<std::int64_t>(kPpmScale));
     }
   }
+  // Outgoing budget: a zone cannot hand more than all of its heat to its
+  // neighbours. Incoming budget: several neighbours together stay bounded.
+  std::map<std::uint64_t, std::int64_t> outgoing;
+  std::map<std::uint64_t, std::int64_t> incoming;
+  for (const CouplingEdge& edge : edges) {
+    outgoing[edge.source.raw()] += static_cast<std::int64_t>(edge.coefficient.value);
+    incoming[edge.sink.raw()] += static_cast<std::int64_t>(edge.coefficient.value);
+  }
+  for (const auto& [source, total] : outgoing) {
+    if (total > kMaxOutgoingCouplingPpm) {
+      return Error(ErrorCode::CouplingBudgetExceeded,
+                   "the outgoing coupling of a zone exceeds unity")
+          .with("source", source)
+          .with("outgoing_ppm", total)
+          .with("limit", kMaxOutgoingCouplingPpm);
+    }
+  }
+  for (const auto& [sink, total] : incoming) {
+    if (total > kMaxIncomingCouplingPpm) {
+      return Error(ErrorCode::CouplingBudgetExceeded,
+                   "the incoming coupling of a zone exceeds its ceiling")
+          .with("sink", sink)
+          .with("incoming_ppm", total)
+          .with("limit", kMaxIncomingCouplingPpm);
+    }
+  }
   return Status();
 }
 
@@ -65,16 +92,11 @@ Result<CouplingGraph> CouplingGraph::create(EdgeList edges, const std::vector<Zo
     return std::binary_search(zones.begin(), zones.end(), id);
   };
 
-  // Every coefficient is checked before the graph is ordered, so a malformed
-  // coefficient is reported as a numeric fault rather than as an ordering
-  // artefact.
-  for (const CouplingEdge& edge : edges) {
-    if (edge.coefficient.value < 0 || edge.coefficient.value > kPpmScale) {
-      return Error(ErrorCode::InvalidCoefficient,
-                   "a coupling coefficient is outside the closed unit interval")
-          .with("coefficient_ppm", static_cast<std::int64_t>(edge.coefficient.value))
-          .with("max", static_cast<std::int64_t>(kPpmScale));
-    }
+  // The coefficients and the budgets are the numeric phase, which precedes the
+  // shape of the graph, so a request that violates both is told the former.
+  const Status numeric = detail::validate_coupling_numeric(edges);
+  if (!numeric.ok()) {
+    return numeric.error();
   }
   for (const CouplingEdge& edge : edges) {
     if (!known(edge.source) || !known(edge.sink)) {
@@ -102,24 +124,6 @@ Result<CouplingGraph> CouplingGraph::create(EdgeList edges, const std::vector<Zo
                    "a coupling pair may only be declared once")
           .with("source", edges[index].source.raw())
           .with("sink", edges[index].sink.raw());
-    }
-  }
-
-  // Outgoing budget: a zone cannot hand more than all of its heat to its
-  // neighbours.
-  for (std::size_t index = 0; index < edges.size();) {
-    const ZoneId source = edges[index].source;
-    std::int64_t total = 0;
-    while (index < edges.size() && edges[index].source == source) {
-      total += static_cast<std::int64_t>(edges[index].coefficient.value);
-      ++index;
-    }
-    if (total > kMaxOutgoingCouplingPpm) {
-      return Error(ErrorCode::CouplingBudgetExceeded,
-                   "the outgoing coupling of a zone exceeds unity")
-          .with("source", source.raw())
-          .with("outgoing_ppm", total)
-          .with("limit", kMaxOutgoingCouplingPpm);
     }
   }
 
@@ -151,13 +155,6 @@ Result<CouplingGraph> CouplingGraph::create(EdgeList edges, const std::vector<Zo
     for (const CouplingEdge& edge : entry.from) {
       total += static_cast<std::int64_t>(edge.coefficient.value);
       carries_heat = carries_heat || edge.coefficient.value > 0;
-    }
-    if (total > kMaxIncomingCouplingPpm) {
-      return Error(ErrorCode::CouplingBudgetExceeded,
-                   "the incoming coupling of a zone exceeds its ceiling")
-          .with("sink", entry.sink.raw())
-          .with("incoming_ppm", total)
-          .with("limit", kMaxIncomingCouplingPpm);
     }
     if (total > graph.contraction_ppm_) {
       graph.contraction_ppm_ = total;

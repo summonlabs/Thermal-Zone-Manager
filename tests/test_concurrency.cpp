@@ -222,6 +222,9 @@ TZM_TEST(concurrency, mutation_racing_close_never_dereferences_a_released_store)
           accepted.fetch_add(1);
         } else if (receipt.error().code() == ErrorCode::StoreClosed ||
                    receipt.error().code() == ErrorCode::ReadOnlyStore ||
+                   // The writers number the same zone from the same start, so
+                   // one that falls behind is told so.
+                   receipt.error().code() == ErrorCode::StaleSequence ||
                    receipt.error().code() == ErrorCode::StaleZoneGeneration ||
                    receipt.error().code() == ErrorCode::StaleEvidenceGeneration ||
                    receipt.error().code() == ErrorCode::EpochMismatch) {

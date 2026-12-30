@@ -29,6 +29,10 @@ namespace thermal_zone_manager {
 inline constexpr std::size_t kMaxZones = 4096;
 inline constexpr std::size_t kMaxCouplingEdges = 65536;
 
+// The largest zone handle. The store records a handle in 32 bits, so a larger
+// one would come back as the handle of another zone.
+inline constexpr std::uint64_t kMaxZoneHandle = 4294967295ULL;
+
 // Coupling budget, in parts per million. The total outgoing coupling of one
 // zone may not exceed unity: a zone cannot hand more than all of its heat to
 // its neighbours. The incoming budget is larger because several neighbours may

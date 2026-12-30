@@ -321,7 +321,9 @@ level_floor(L)                = derate_onset + floor((L-1) * span / steps)
 `level_floor(L)` is the highest temperature whose instantaneous level is at most
 `L-1`, so the release condition carries a real margin. A missing, stale, future
 or recovered observation never releases a step: the update is held, the
-published level is unchanged, and the recovery progress is reset. The number of
+published level is unchanged, and the recovery progress is reset. One observation
+counts once, however often it is evaluated and published. A zone that is declared
+with another ladder resolution keeps at least its published fraction. The number of
 level changes over a sequence of N observations is therefore at most the number
 of escalations plus `N / release_hold_observations`.
 
@@ -401,7 +403,11 @@ never fresh even when its timestamp is still inside its validity window. After a
 restart every zone therefore reports `Unknown` headroom and an
 `Indeterminate` constraint until a strictly newer observation arrives from a
 live source. Re-delivering an identical observation is a replay: it returns the
-original receipt and does not clear the recovered marker.
+original receipt and does not clear the recovered marker. The receipt of an
+observation is remembered by the process that accepted it; after a restart a
+redelivery is answered with the generation that was recovered. An observation
+that carries the provenance `RecoveredStore` says of itself that it was read back
+and is held as recovered.
 
 ### Path hardening
 
@@ -545,6 +551,7 @@ tzm scenario --store <dir>
   the same store: command identities are derived from the live revision, and the
   configuration precondition is read from the engine.
 - An unknown command or option exits 2 with a message on stderr.
+- A folder name is taken as it is written, whatever the code page of the host.
 
 ---
 
@@ -610,13 +617,14 @@ library lifecycle. It never references the source tree.
 
 | Configuration | Build | Test |
 | --- | --- | --- |
-| MSVC 19.44 / Release / `/W4 /permissive- /WX /utf-8` | clean, zero warnings | `ctest`: 13 of 13 passed |
-| MSVC 19.44 / Debug / `/W4 /permissive- /WX /utf-8` | clean, zero warnings | `ctest`: 13 of 13 passed |
-| MSVC 19.44 / Debug / `/fsanitize=address` | clean, zero warnings | `ctest`: 13 of 13 passed |
+| MSVC 19.44 / Release / `/W4 /permissive- /WX /utf-8` | clean, zero warnings | `ctest`: 27 of 27 passed |
+| MSVC 19.44 / Debug / `/W4 /permissive- /WX /utf-8` | clean, zero warnings | `ctest`: 27 of 27 passed |
+| MSVC 19.44 / Debug / `/fsanitize=address` | clean, zero warnings | `ctest`: 27 of 27 passed |
 
 The ctest surface is the unit, property, adversarial, corruption, concurrency,
 multi-process, restart and process-death suite, the eight examples, three CLI
-paths and a quick benchmark smoke run. The library test binary contains one
+paths, a quick benchmark smoke run and fourteen contract programs under
+`tests/contract`, one for each promise of this document. The library test binary contains one
 hundred and twenty-two test cases; the binary was also run repeatedly in Release
 and Debug to check for order-dependent or timing-dependent behaviour.
 
@@ -743,6 +751,7 @@ examples/                       eight programs over the stable public API
 benchmarks/                     completed-operation benchmarks
 tests/                          the proof obligations, one file per area
 tests/support/                  harness, fixtures, real child processes, reference model
+tests/contract/                 one program for each promise of this document
 tests/package_consumer/         an independent out-of-tree find_package consumer
 ```
 

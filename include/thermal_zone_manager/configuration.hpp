@@ -26,6 +26,13 @@
 
 namespace thermal_zone_manager {
 
+class ByteReader;
+class Configuration;
+
+namespace detail {
+Result<Configuration> decode_configuration(ByteReader& reader);
+}  // namespace detail
+
 // The declared, generation-stamped world: zones, coupling and policy.
 //
 // A Configuration is immutable once built. Replacing the declared world
@@ -33,7 +40,7 @@ namespace thermal_zone_manager {
 // bumped EvidenceGeneration; observations stamped with the previous evidence
 // generation are not re-interpreted under the new one, they are reported as
 // superseded.
-class Configuration {
+class TZM_CLASS_API Configuration {
  public:
   using ZoneList = std::vector<ZoneConfiguration>;
 
@@ -74,6 +81,18 @@ class Configuration {
   void compute_digest();
 
  private:
+  friend Result<Configuration> detail::decode_configuration(ByteReader& reader);
+
+  // create() for a declaration that comes out of a store. Earlier builds
+  // accepted two zones with one name when their handles were not
+  // neighbours; such a store must still open.
+  static Result<Configuration> restore(ZoneList zones, CouplingGraph coupling, ThermalPolicy policy,
+                                       ConfigurationGeneration generation,
+                                       EvidenceGeneration evidence_generation);
+  static Result<Configuration> build(ZoneList zones, CouplingGraph coupling, ThermalPolicy policy,
+                                     ConfigurationGeneration generation,
+                                     EvidenceGeneration evidence_generation, bool shared_names);
+
   ZoneList zones_;
   CouplingGraph coupling_;
   ThermalPolicy policy_;

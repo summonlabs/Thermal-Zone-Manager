@@ -29,7 +29,7 @@ namespace thermal_zone_manager {
 // The declared configuration of one thermal zone. Everything here is supplied
 // by an operator or an upstream planner; nothing here is derived from an
 // observation.
-struct ZoneConfiguration {
+struct TZM_CLASS_API ZoneConfiguration {
   ZoneId id;
   ZoneName name;
   ZoneGeneration generation;

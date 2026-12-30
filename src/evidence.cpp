@@ -16,6 +16,7 @@
 #include <string_view>
 
 #include "thermal_zone_manager/limits.hpp"
+#include "validation.hpp"
 
 namespace thermal_zone_manager {
 
@@ -55,47 +56,88 @@ std::string_view to_string(EvidenceFreshness freshness) {
 
 bool is_usable(EvidenceFreshness freshness) { return freshness == EvidenceFreshness::Fresh; }
 
-Status TemperatureObservation::validate() const {
-  if (zone.is_zero()) {
-    return Error(ErrorCode::UnknownZone, "an observation must name a zone");
-  }
-  if (sequence.is_zero()) {
-    return Error(ErrorCode::StaleSequence,
-                 "an observation sequence starts at one and may never be zero");
-  }
-  if (!is_plausible(temperature)) {
-    return Error(ErrorCode::InvalidTemperature,
-                 "an observed temperature is not physically plausible")
-        .with("millicelsius", temperature.value);
-  }
-  if (heat.has_value()) {
-    if (heat->value < 0 || heat->value > kMaxPlausibleMilliWatts) {
+namespace detail {
+
+Status validate_observation_structural(const TemperatureObservation& observation) {
+  if (observation.heat.has_value()) {
+    if (observation.heat->value < 0 || observation.heat->value > kMaxPlausibleMilliWatts) {
       return Error(ErrorCode::InvalidArgument, "an observed heat load is outside its range")
-          .with("milliwatts", heat->value)
+          .with("milliwatts", observation.heat->value)
           .with("max", kMaxPlausibleMilliWatts);
     }
   }
-  if (validity.value < kMinFreshnessWindowNs || validity.value > kMaxFreshnessWindowNs) {
-    return Error(ErrorCode::InvalidFreshnessWindow,
-                 "an observation validity window is outside its supported range")
-        .with("validity_ns", validity.value)
-        .with("min", kMinFreshnessWindowNs)
-        .with("max", kMaxFreshnessWindowNs);
-  }
-  if (source.empty()) {
+  if (observation.source.empty()) {
     return Error(ErrorCode::InvalidArgument, "an observation must name its source");
   }
-  if (publisher_epoch.is_zero()) {
-    return Error(ErrorCode::MissingEpoch, "an observation must carry its publisher epoch");
+  // The store refuses a kind it does not know, so one that was accepted would
+  // make the store unreadable from the next open on.
+  if (static_cast<unsigned>(observation.provenance) >
+      static_cast<unsigned>(ProvenanceKind::RecoveredStore)) {
+    return Error(ErrorCode::InvalidArgument, "an observation must carry a declared provenance kind")
+        .with("provenance", static_cast<std::uint64_t>(observation.provenance));
   }
-  if (publisher_incarnation.is_zero()) {
+  if (observation.publisher_incarnation.is_zero()) {
     return Error(ErrorCode::InvalidArgument,
                  "an observation must carry its publisher incarnation");
   }
-  if (observed_at.value <= 0) {
+  if (observation.observed_at.value <= 0) {
     return Error(ErrorCode::InvalidArgument,
                  "an observation timestamp must be a positive Unix epoch instant")
-        .with("observed_at_ns", observed_at.value);
+        .with("observed_at_ns", observation.observed_at.value);
+  }
+  return Status();
+}
+
+Status validate_observation_epoch(const TemperatureObservation& observation) {
+  if (observation.publisher_epoch.is_zero()) {
+    return Error(ErrorCode::MissingEpoch, "an observation must carry its publisher epoch");
+  }
+  return Status();
+}
+
+Status validate_observation_numeric(const TemperatureObservation& observation) {
+  if (!is_plausible(observation.temperature)) {
+    return Error(ErrorCode::InvalidTemperature,
+                 "an observed temperature is not physically plausible")
+        .with("millicelsius", observation.temperature.value);
+  }
+  if (observation.validity.value < kMinFreshnessWindowNs ||
+      observation.validity.value > kMaxFreshnessWindowNs) {
+    return Error(ErrorCode::InvalidFreshnessWindow,
+                 "an observation validity window is outside its supported range")
+        .with("validity_ns", observation.validity.value)
+        .with("min", kMinFreshnessWindowNs)
+        .with("max", kMaxFreshnessWindowNs);
+  }
+  return Status();
+}
+
+Status validate_observation_identity(const TemperatureObservation& observation) {
+  if (observation.zone.is_zero()) {
+    return Error(ErrorCode::UnknownZone, "an observation must name a zone");
+  }
+  return Status();
+}
+
+Status validate_observation_sequence(const TemperatureObservation& observation) {
+  if (observation.sequence.is_zero()) {
+    return Error(ErrorCode::StaleSequence,
+                 "an observation sequence starts at one and may never be zero");
+  }
+  return Status();
+}
+
+}  // namespace detail
+
+Status TemperatureObservation::validate() const {
+  for (Status (*const phase)(const TemperatureObservation&) :
+       {&detail::validate_observation_structural, &detail::validate_observation_epoch,
+        &detail::validate_observation_numeric, &detail::validate_observation_identity,
+        &detail::validate_observation_sequence}) {
+    const Status status = phase(*this);
+    if (!status.ok()) {
+      return status;
+    }
   }
   return Status();
 }

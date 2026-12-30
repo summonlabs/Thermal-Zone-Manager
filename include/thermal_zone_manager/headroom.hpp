@@ -48,7 +48,7 @@ TZM_API bool is_proven(HeadroomStatus status);
 // The computed margin of a zone.
 //
 //   temperature_margin = ceiling_temp - effective_temperature
-//   power_margin       = floor(temperature_margin * 1000 / thermal_resistance)
+//   power_margin       = floor(temperature_margin * 1000000 / thermal_resistance)
 //
 // A negative temperature margin means the zone is already above its declared
 // ceiling; the power margin is then also negative and the placement allowance

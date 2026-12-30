@@ -46,7 +46,7 @@ TZM_API std::string_view to_string(ThermalBand band);
 // and every bound must be physically plausible. The ordering is strict between
 // the floor, the derating onset and the ceiling so that the derating ramp is
 // never empty and the ladder has a positive span to divide.
-struct TemperatureEnvelope {
+struct TZM_CLASS_API TemperatureEnvelope {
   MilliCelsius floor_temp{};
   MilliCelsius derate_onset{};
   MilliCelsius ceiling_temp{};

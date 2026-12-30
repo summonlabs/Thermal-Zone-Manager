@@ -38,6 +38,7 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -132,12 +133,14 @@ Status validate_components(const std::string& path) {
 
 #if defined(_WIN32)
 
+// Empty for text that is not UTF-8: a replacement character would name another
+// file.
 std::wstring widen(const std::string& text) {
   if (text.empty()) {
     return std::wstring();
   }
-  const int needed = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
-                                         nullptr, 0);
+  const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(),
+                                         static_cast<int>(text.size()), nullptr, 0);
   if (needed <= 0) {
     return std::wstring();
   }
@@ -183,6 +186,17 @@ std::string system_error_text(unsigned long code) {
 
 #endif
 
+// Paths are UTF-8 everywhere in this library. The narrow constructor of
+// std::filesystem::path reads them in the code page of the host instead, which
+// names another folder as soon as a letter lies outside ASCII.
+std::filesystem::path native_path(const std::string& text) {
+#if defined(_WIN32)
+  return std::filesystem::path(widen(text));
+#else
+  return std::filesystem::path(text);
+#endif
+}
+
 }  // namespace
 
 Result<std::string> final_path_of(NativeFile file) {
@@ -207,7 +221,9 @@ Result<std::string> final_path_of(NativeFile file) {
   }
   buffer.resize(written);
   std::wstring text = buffer;
-  if (text.rfind(L"\\\\?\\", 0) == 0) {
+  if (text.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+    text = L"\\\\" + text.substr(8);  // a share keeps its leading separators
+  } else if (text.rfind(L"\\\\?\\", 0) == 0) {
     text = text.substr(4);
   }
   return narrow(text);
@@ -243,9 +259,76 @@ std::string join_path(const std::string& base, const std::string& leaf) {
 }
 
 bool path_exists(const std::string& path) {
+#if defined(_WIN32)
+  return GetFileAttributesW(widen(path).c_str()) != INVALID_FILE_ATTRIBUTES;
+#else
   std::error_code code;
-  return std::filesystem::exists(std::filesystem::path(path), code);
+  return std::filesystem::exists(native_path(path), code);
+#endif
 }
+
+namespace {
+
+bool is_folder(const std::string& path) {
+#if defined(_WIN32)
+  const DWORD attributes = GetFileAttributesW(widen(path).c_str());
+  return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+  std::error_code code;
+  return std::filesystem::is_directory(native_path(path), code);
+#endif
+}
+
+// Absolute and normalised. The operating system does it on Windows, because not
+// every standard library there knows the root of a share.
+std::string absolute_path(const std::string& path) {
+#if defined(_WIN32)
+  const std::wstring wide = widen(path);
+  if (wide.empty()) {
+    return std::string();
+  }
+  const DWORD needed = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
+  std::wstring full(needed, L'\0');
+  const DWORD written = GetFullPathNameW(wide.c_str(), needed, full.data(), nullptr);
+  if (needed == 0 || written == 0 || written >= needed) {
+    return std::string();
+  }
+  full.resize(written);
+  return narrow(full);
+#else
+  std::error_code code;
+  const std::filesystem::path absolute = std::filesystem::absolute(native_path(path), code);
+  return code ? std::string() : absolute.lexically_normal().string();
+#endif
+}
+
+// Creates a folder and those above it. Returns an empty text or the reason.
+std::string create_folders(const std::string& path) {
+#if defined(_WIN32)
+  const std::wstring wide = widen(path);
+  if (CreateDirectoryW(wide.c_str(), nullptr) != 0) {
+    return std::string();
+  }
+  DWORD code = GetLastError();
+  const std::size_t cut = path.find_last_of("\\/");
+  if (code == ERROR_PATH_NOT_FOUND && cut != std::string::npos && cut > 2) {
+    std::string above = create_folders(path.substr(0, cut));
+    if (!above.empty()) {
+      return above;
+    }
+    code = CreateDirectoryW(wide.c_str(), nullptr) != 0 ? ERROR_SUCCESS : GetLastError();
+  }
+  return code == ERROR_SUCCESS || (code == ERROR_ALREADY_EXISTS && is_folder(path))
+             ? std::string()
+             : system_error_text(code);
+#else
+  std::error_code code;
+  std::filesystem::create_directories(native_path(path), code);
+  return code ? code.message() : std::string();
+#endif
+}
+
+}  // namespace
 
 Result<std::string> canonical_directory(const std::string& path, bool create_if_missing) {
   if (path.empty()) {
@@ -260,36 +343,32 @@ Result<std::string> canonical_directory(const std::string& path, bool create_if_
     return input_components.error();
   }
 
-  std::error_code code;
-  const std::filesystem::path raw(path);
-  std::filesystem::path absolute = std::filesystem::absolute(raw, code);
-  if (code) {
-    return Error(ErrorCode::StorePathInvalid, "a store root could not be made absolute")
+  const std::string normalized = absolute_path(path);
+  if (normalized.empty()) {
+    return Error(ErrorCode::StorePathInvalid,
+                 "a store root must be well-formed UTF-8 and have an absolute form")
         .with("path", path);
   }
-  absolute = absolute.lexically_normal();
-  const std::string normalized = absolute.string();
   const Status normalized_components = validate_components(normalized);
   if (!normalized_components.ok()) {
     return normalized_components.error();
   }
 
-  if (!std::filesystem::exists(absolute, code)) {
+  if (!path_exists(normalized)) {
     if (!create_if_missing) {
       return Error(ErrorCode::StoreUnavailable, "the store directory does not exist")
           .with("path", normalized);
     }
-    std::error_code create_code;
-    if (!std::filesystem::create_directories(absolute, create_code) && create_code) {
+    const std::string refused = create_folders(normalized);
+    if (!refused.empty()) {
       return Error(ErrorCode::IoFailure, "the store directory could not be created")
           .with("path", normalized)
-          .with("system_error", create_code.message());
+          .with("system_error", refused);
     }
-  } else if (!std::filesystem::is_directory(absolute, code)) {
+  } else if (!is_folder(normalized)) {
     return Error(ErrorCode::StoreUnavailable, "the store root exists but is not a directory")
         .with("path", normalized);
   }
-
   // Opening the directory and asking the kernel for its final path resolves
   // every reparse point, junction and symbolic link. Two processes naming the
   // same directory through different links therefore agree on one identity.
@@ -376,8 +455,9 @@ Status lock_exclusive(NativeFile file, Nanoseconds wait) {
   for (;;) {
 #if defined(_WIN32)
     OVERLAPPED overlapped{};
-    const DWORD flags = LOCKFILE_EXCLUSIVE_LOCK |
-                        (wait.value > 0 ? 0U : LOCKFILE_FAIL_IMMEDIATELY);
+    // Without LOCKFILE_FAIL_IMMEDIATELY the call itself waits, for as long as
+    // the holder likes, and the budget below never comes into play.
+    const DWORD flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
     if (LockFileEx(static_cast<HANDLE>(file), flags, 0, 1, 0, &overlapped) != 0) {
       return Status();
     }
@@ -388,15 +468,12 @@ Status lock_exclusive(NativeFile file, Nanoseconds wait) {
           .with("system_error", system_error_text(code));
     }
 #else
-    struct flock operation {};
-    operation.l_type = static_cast<short>(F_WRLCK);
-    operation.l_whence = static_cast<short>(SEEK_SET);
-    operation.l_start = 0;
-    operation.l_len = 0;
-    if (::fcntl(static_cast<int>(reinterpret_cast<std::intptr_t>(file)), F_SETLK, &operation) == 0) {
+    // flock() belongs to the open file. A POSIX record lock belongs to the
+    // process and would let a second engine of this process in.
+    if (::flock(static_cast<int>(reinterpret_cast<std::intptr_t>(file)), LOCK_EX | LOCK_NB) == 0) {
       return Status();
     }
-    if (errno != EACCES && errno != EAGAIN) {
+    if (errno != EWOULDBLOCK && errno != EINTR) {
       return Error(ErrorCode::IoFailure, "the writer lock could not be taken")
           .with("system_error", std::strerror(errno));
     }
@@ -423,12 +500,7 @@ Status unlock(NativeFile file) {
   }
   return Status();
 #else
-  struct flock operation {};
-  operation.l_type = static_cast<short>(F_UNLCK);
-  operation.l_whence = static_cast<short>(SEEK_SET);
-  operation.l_start = 0;
-  operation.l_len = 0;
-  if (::fcntl(static_cast<int>(reinterpret_cast<std::intptr_t>(file)), F_SETLK, &operation) != 0) {
+  if (::flock(static_cast<int>(reinterpret_cast<std::intptr_t>(file)), LOCK_UN) != 0) {
     return Error(ErrorCode::IoFailure, "the writer lock could not be released")
         .with("system_error", std::strerror(errno));
   }
@@ -618,13 +690,13 @@ Status create_file(const std::string& path, std::uint64_t size) {
 
 Status delete_file(const std::string& path) noexcept {
   std::error_code code;
-  std::filesystem::remove(std::filesystem::path(path), code);
+  std::filesystem::remove(native_path(path), code);
   return Status();
 }
 
 Status rename_file(const std::string& from, const std::string& to) {
   std::error_code code;
-  std::filesystem::rename(std::filesystem::path(from), std::filesystem::path(to), code);
+  std::filesystem::rename(native_path(from), native_path(to), code);
   if (code) {
     return Error(ErrorCode::IoFailure, "a staged file could not be published by rename")
         .with("from", from)

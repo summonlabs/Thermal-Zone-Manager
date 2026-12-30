@@ -13,21 +13,27 @@
 
 #include "thermal_zone_manager/zone.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
 
+#include "thermal_zone_manager/limits.hpp"
 #include "validation.hpp"
 
 namespace thermal_zone_manager {
 
 namespace detail {
 
-Status validate_zone_structural(const ZoneConfiguration& zone) {
+Status validate_zone_declaration(const ZoneConfiguration& zone) {
+  if (zone.id.raw() > kMaxZoneHandle) {
+    return Error(ErrorCode::InvalidArgument, "a zone handle must fit into 32 bits")
+        .with("zone", zone.id.raw())
+        .with("max", kMaxZoneHandle);
+  }
   if (zone.name.empty()) {
     return Error(ErrorCode::InvalidArgument, "a zone must carry a name")
-        .with("zone", zone.id.raw());
-  }
-  if (zone.generation.is_zero()) {
-    return Error(ErrorCode::InvalidArgument, "a zone must carry a non-zero generation")
         .with("zone", zone.id.raw());
   }
   if (zone.declared_heat.has_value()) {
@@ -39,6 +45,14 @@ Status validate_zone_structural(const ZoneConfiguration& zone) {
     }
   }
   return Status();
+}
+
+Status validate_zone_structural(const ZoneConfiguration& zone) {
+  if (zone.generation.is_zero()) {
+    return Error(ErrorCode::InvalidArgument, "a zone must carry a non-zero generation")
+        .with("zone", zone.id.raw());
+  }
+  return validate_zone_declaration(zone);
 }
 
 Status validate_zone_numeric(const ZoneConfiguration& zone) {
@@ -79,6 +93,35 @@ Status validate_zone_numeric(const ZoneConfiguration& zone) {
 Status validate_zone_identity(const ZoneConfiguration& zone) {
   if (zone.id.is_zero()) {
     return Error(ErrorCode::UnknownZone, "zone handle zero is reserved and never valid");
+  }
+  return Status();
+}
+
+Status validate_identities(const std::vector<ZoneConfiguration>& zones) {
+  std::vector<std::uint64_t> handles;
+  std::vector<std::string_view> names;
+  handles.reserve(zones.size());
+  names.reserve(zones.size());
+  for (const ZoneConfiguration& zone : zones) {
+    const Status identity = validate_zone_identity(zone);
+    if (!identity.ok()) {
+      return identity;
+    }
+    handles.push_back(zone.id.raw());
+    names.push_back(zone.name.str());
+  }
+  std::sort(handles.begin(), handles.end());
+  const auto handle = std::adjacent_find(handles.begin(), handles.end());
+  if (handle != handles.end()) {
+    return Error(ErrorCode::DuplicateZoneId, "a zone handle is declared more than once")
+        .with("zone", *handle);
+  }
+  // Two zones that share a name need not be neighbours in handle order.
+  std::sort(names.begin(), names.end());
+  const auto name = std::adjacent_find(names.begin(), names.end());
+  if (name != names.end()) {
+    return Error(ErrorCode::DuplicateZoneName, "a zone name is declared more than once")
+        .with("name", std::string(*name));
   }
   return Status();
 }

@@ -171,11 +171,15 @@ target_include_directories(thermal_zone_manager
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 target_compile_features(thermal_zone_manager PUBLIC cxx_std_20)
+# Mutexes and the wait for the writer lock need the thread library with some toolchains.
+find_package(Threads REQUIRED)
+target_link_libraries(thermal_zone_manager PUBLIC Threads::Threads)
 set_target_properties(thermal_zone_manager PROPERTIES
   OUTPUT_NAME thermal_zone_manager
   POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden
-  VISIBILITY_INLINES_HIDDEN ON)
+  VISIBILITY_INLINES_HIDDEN ON
+  WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 if(BUILD_SHARED_LIBS)
   target_compile_definitions(thermal_zone_manager
@@ -275,6 +279,8 @@ if(TZM_BUILD_TESTS)
              COMMAND tzm scenario --store ${CMAKE_CURRENT_BINARY_DIR}/cli-scenario-store)
     add_test(NAME tzm.cli.inspect
              COMMAND tzm inspect --store ${CMAKE_CURRENT_BINARY_DIR}/cli-scenario-store)
+    # The inspection reads the store the scenario writes.
+    set_tests_properties(tzm.cli.inspect PROPERTIES DEPENDS tzm.cli.scenario)
   endif()
 
   if(TZM_BUILD_BENCHMARKS)
@@ -282,6 +288,8 @@ if(TZM_BUILD_TESTS)
              COMMAND tzm_benchmark --quick
                      --store ${CMAKE_CURRENT_BINARY_DIR}/benchmark-store)
   endif()
+
+  add_subdirectory(tests/contract)
 endif()
 
 # ---------------------------------------------------------------------------

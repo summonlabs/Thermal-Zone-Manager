@@ -144,7 +144,7 @@ struct EpochReceipt {
 // the state mutex in shared mode, or only the recent-evaluation mutex. The two
 // mutexes are never held at the same time, and no callback of any kind is
 // invoked while a lock is held, so there is no re-entry path into this object.
-class ThermalZoneEngine {
+class TZM_CLASS_API ThermalZoneEngine {
  public:
   // Opens (and, when asked, creates) the store, recovers the durable
   // generation, and marks every recovered observation as not-fresh.

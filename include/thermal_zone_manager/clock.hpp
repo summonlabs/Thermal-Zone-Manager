@@ -26,7 +26,7 @@ namespace thermal_zone_manager {
 // The single source of "now" used by freshness classification, receipt
 // stamping and evaluation. The instant used for a decision is always read from
 // the engine's clock; a caller never supplies it.
-class Clock {
+class TZM_CLASS_API Clock {
  public:
   virtual ~Clock() = default;
   virtual Timestamp now() const = 0;
@@ -41,7 +41,7 @@ TZM_API Timestamp system_now();
 // A clock whose value only moves when the test moves it. Supplied by the
 // public API so a downstream consumer can drive deterministic freshness
 // scenarios without waiting on wall time.
-class TZM_API ManualClock final : public Clock {
+class TZM_CLASS_API ManualClock final : public Clock {
  public:
   ManualClock() = default;
   explicit ManualClock(Timestamp start) : now_(start.value) {}

@@ -33,7 +33,7 @@
 //
 // Dimensional identity used by the headroom maths:
 //
-//   rise[mC] = heat[mW] * resistance[uK/W] / 1000000000
+//   rise[mC] = heat[mW] * resistance[uK/W] / 1000000
 //   heat[mW] = rise[mC] * 1000000 / resistance[uK/W]
 //
 // Derivation: P[W] = heat[mW] / 1000, R[K/W] = resistance[uK/W] / 1000000, and

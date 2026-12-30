@@ -53,7 +53,7 @@ struct CouplingEdge {
 //   * the incoming coefficients of one zone sum to at most 4000000;
 //   * edges() is in ascending (source, sink) order and incoming() is in
 //     ascending source order, so iteration is a total order.
-class CouplingGraph {
+class TZM_CLASS_API CouplingGraph {
  public:
   using EdgeList = std::vector<CouplingEdge>;
 

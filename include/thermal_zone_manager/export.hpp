@@ -32,4 +32,13 @@
 #endif
 #endif
 
+// Decoration of a class with members defined in the library. The Microsoft
+// compiler warns about every standard container in an exported class, so there
+// the build exports the members instead.
+#if defined(_MSC_VER)
+#define TZM_CLASS_API
+#else
+#define TZM_CLASS_API TZM_API
+#endif
+
 #endif  // THERMAL_ZONE_MANAGER_EXPORT_HPP

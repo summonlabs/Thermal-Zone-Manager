@@ -71,7 +71,7 @@ enum class ConstraintReason : std::uint8_t {
 TZM_API std::string_view to_string(ConstraintReason reason);
 
 // One zone's emitted placement constraint.
-struct PlacementConstraint {
+struct TZM_CLASS_API PlacementConstraint {
   ZoneId zone;
   ZoneGeneration zone_generation;
   ConfigurationGeneration configuration_generation;

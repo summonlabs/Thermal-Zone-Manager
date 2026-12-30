@@ -135,7 +135,7 @@ struct CommitOutcome {
 // checksum, and open() ignores it. Recovery always selects the valid slot with
 // the greatest commit sequence, so the store resolves to exactly one complete
 // generation and never to a hybrid.
-class DurableStore {
+class TZM_CLASS_API DurableStore {
  public:
   static Result<std::unique_ptr<DurableStore>> open(const StoreOptions& options);
 

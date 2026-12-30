@@ -28,6 +28,18 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// windows.h comes first
+#include <shellapi.h>
+#endif
+
 namespace tzm = thermal_zone_manager;
 
 namespace {
@@ -381,11 +393,40 @@ int run_scenario(const std::string& store_root) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+namespace {
+
+// The arguments in UTF-8, which is what the library takes. On Windows the
+// arguments of main() are in the code page of the host, where a folder name
+// may have no spelling at all.
+std::vector<std::string> arguments_of(int argc, char** argv) {
   std::vector<std::string> args;
+#if defined(_WIN32)
+  static_cast<void>(argv);
+  int count = 0;
+  wchar_t** const wide = CommandLineToArgvW(GetCommandLineW(), &count);
+  if (wide != nullptr && count == argc) {
+    for (int index = 1; index < count; ++index) {
+      const int needed =
+          WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, nullptr, 0, nullptr, nullptr);
+      std::string text(static_cast<std::size_t>(needed > 0 ? needed : 1), '\0');
+      WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, text.data(), needed, nullptr, nullptr);
+      text.pop_back();
+      args.push_back(std::move(text));
+    }
+    LocalFree(wide);
+    return args;
+  }
+#endif
   for (int index = 1; index < argc; ++index) {
     args.emplace_back(argv[index]);
   }
+  return args;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const std::vector<std::string> args = arguments_of(argc, argv);
 
   if (args.empty() || args[0] == "--help" || args[0] == "-h") {
     print_usage(std::cout);

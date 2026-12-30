@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "serialize.hpp"
@@ -34,6 +35,23 @@ Result<Configuration> Configuration::create(ZoneList zones, CouplingGraph coupli
                                             ThermalPolicy policy,
                                             ConfigurationGeneration generation,
                                             EvidenceGeneration evidence_generation) {
+  return build(std::move(zones), std::move(coupling), policy, generation, evidence_generation,
+               false);
+}
+
+Result<Configuration> Configuration::restore(ZoneList zones, CouplingGraph coupling,
+                                             ThermalPolicy policy,
+                                             ConfigurationGeneration generation,
+                                             EvidenceGeneration evidence_generation) {
+  return build(std::move(zones), std::move(coupling), policy, generation, evidence_generation,
+               true);
+}
+
+Result<Configuration> Configuration::build(ZoneList zones, CouplingGraph coupling,
+                                           ThermalPolicy policy,
+                                           ConfigurationGeneration generation,
+                                           EvidenceGeneration evidence_generation,
+                                           bool shared_names) {
   // -- phase 2: structural validity and resource bounds ---------------------
   if (zones.empty()) {
     return Error(ErrorCode::EmptyConfiguration,
@@ -75,23 +93,12 @@ Result<Configuration> Configuration::create(ZoneList zones, CouplingGraph coupli
   }
 
   // -- phase 6: identity ----------------------------------------------------
-  for (const ZoneConfiguration& zone : zones) {
-    const Status identity = detail::validate_zone_identity(zone);
-    if (!identity.ok()) {
-      return identity.error();
-    }
+  const Status identity = detail::validate_identities(zones);
+  if (!identity.ok() &&
+      !(shared_names && identity.error().code() == ErrorCode::DuplicateZoneName)) {
+    return identity.error();
   }
   std::sort(zones.begin(), zones.end(), zone_less);
-  for (std::size_t index = 1; index < zones.size(); ++index) {
-    if (zones[index - 1].id == zones[index].id) {
-      return Error(ErrorCode::DuplicateZoneId, "a zone handle is declared more than once")
-          .with("zone", zones[index].id.raw());
-    }
-    if (zones[index - 1].name == zones[index].name) {
-      return Error(ErrorCode::DuplicateZoneName, "a zone name is declared more than once")
-          .with("name", zones[index].name.str());
-    }
-  }
 
   // -- phase 7: coupling graph ---------------------------------------------
   std::vector<ZoneId> ids;

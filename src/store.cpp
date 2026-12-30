@@ -21,6 +21,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -97,6 +98,7 @@ struct SlotReadResult {
   std::string reason;
   SlotHeader header;
   std::vector<std::byte> payload;
+  std::vector<std::byte> header_bytes;  // as they were read, whatever they hold
 };
 
 bool is_all_zero(std::span<const std::byte> data) {
@@ -184,6 +186,9 @@ Result<std::unique_ptr<DurableStore>> DurableStore::open(const StoreOptions& opt
       return locked.error();
     }
     store->holds_writer_ = true;
+    // Asked again under the lock: another process may have created the store
+    // while this one waited, and creating it once more would replace it.
+    store->recovery_.store_existed = detail::path_exists(store->state_path_);
   }
 
   if (!store->recovery_.store_existed) {
@@ -320,6 +325,7 @@ SlotReadResult read_slot(detail::NativeFile handle, std::uint32_t offset,
     return result;
   }
   const std::span<const std::byte> header = header_bytes.value();
+  result.header_bytes = header_bytes.value();
   if (is_all_zero(header)) {
     result.empty = true;
     result.reason = "never written";
@@ -458,8 +464,35 @@ Status DurableStore::load() {
   }
   slot_capacity_ = capacity;
 
-  const SlotReadResult first = read_slot(handle_, slot_a, slot_capacity_);
-  const SlotReadResult second = read_slot(handle_, slot_b, slot_capacity_);
+  SlotReadResult first = read_slot(handle_, slot_a, slot_capacity_);
+  SlotReadResult second = read_slot(handle_, slot_b, slot_capacity_);
+  if (!holds_writer_) {
+    // A writer may publish while this reader looks. It overwrites the published
+    // slot only after it has published the other one, so what was read first is
+    // still the newest generation as long as its header has not changed.
+    // Otherwise both slots may look torn, or the older one like the only one.
+    const auto unchanged = [this](std::uint32_t offset, const SlotReadResult& slot) {
+      const Result<std::vector<std::byte>> now =
+          detail::read_at(handle_, offset, kStoreSlotHeaderBytes);
+      return now.ok() && now.value() == slot.header_bytes;
+    };
+    const auto one_view = [&]() {
+      if (first.readable && second.readable) {
+        return true;
+      }
+      return (second.readable || unchanged(slot_a, first)) &&
+             (first.readable || unchanged(slot_b, second));
+    };
+    constexpr int kViews = 1000;
+    for (int view = 1; !one_view(); ++view) {
+      if (view == kViews) {
+        return Error(ErrorCode::StoreBusy, "a writer publishes faster than the store can be read");
+      }
+      std::this_thread::yield();
+      first = read_slot(handle_, slot_a, slot_capacity_);
+      second = read_slot(handle_, slot_b, slot_capacity_);
+    }
+  }
 
   const bool first_ok = first.readable;
   const bool second_ok = second.readable;
@@ -625,10 +658,6 @@ Result<CommitOutcome> DurableStore::commit(const CommitRequest& request) {
   fencing_.policy_generation = header.policy_generation;
   payload_.assign(request.payload.begin(), request.payload.end());
   published_slot_ = target_slot;
-  recovery_.recovered = true;
-  recovery_.payload_bytes = payload_.size();
-  recovery_.commit = fencing_.commit;
-  recovery_.revision = fencing_.revision;
 
   CommitOutcome outcome;
   outcome.commit = header.commit;

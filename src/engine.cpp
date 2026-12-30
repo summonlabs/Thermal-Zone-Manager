@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -30,6 +31,7 @@
 #include "thermal_zone_manager/canonical.hpp"
 #include "thermal_zone_manager/digest.hpp"
 #include "thermal_zone_manager/limits.hpp"
+#include "validation.hpp"
 #include "world.hpp"
 
 namespace thermal_zone_manager {
@@ -109,8 +111,19 @@ CanonicalRequest canonicalise(const ConfigurationRequest& request) {
   return result;
 }
 
-std::uint64_t configuration_request_fingerprint(const ConfigurationRequest& request) {
-  const CanonicalRequest canonical = canonicalise(request);
+// `with_generations` reproduces the fingerprint of earlier builds, which also
+// covered the generations a caller happened to fill in. The engine assigns
+// those, so they are no content of the request.
+std::uint64_t configuration_request_fingerprint(const ConfigurationRequest& request,
+                                                bool with_generations) {
+  CanonicalRequest canonical = canonicalise(request);
+  ThermalPolicy policy = request.policy;
+  if (!with_generations) {
+    policy.generation = PolicyGeneration::zero();
+    for (ZoneConfiguration& zone : canonical.zones) {
+      zone.generation = ZoneGeneration::zero();
+    }
+  }
   // The fingerprint covers the semantic content of the declared world and the
   // epoch it is declared under. The expected generation is the precondition,
   // not the content, so it is deliberately excluded: a redelivery of the same
@@ -129,7 +142,7 @@ std::uint64_t configuration_request_fingerprint(const ConfigurationRequest& requ
     writer.put_u32(static_cast<std::uint32_t>(edge.sink.raw()));
     writer.put_u32(static_cast<std::uint32_t>(edge.coefficient.value));
   }
-  encode_policy(writer, request.policy);
+  encode_policy(writer, policy);
   return fingerprint_bytes(writer);
 }
 
@@ -159,6 +172,22 @@ std::uint64_t evaluation_commit_fingerprint(const EvaluationResult& evaluation,
     writer.put_u32(zone.derating_after.hold_count);
   }
   return fingerprint_bytes(writer);
+}
+
+// Carries a published derating over to another ladder resolution. The level is
+// converted so that the published fraction never falls: a new resolution is no
+// evidence that the zone became cooler.
+DeratingState carry_derating(const DeratingState& current, std::uint32_t steps) {
+  if (current.published_steps == 0 || current.published_steps == steps) {
+    return clamp_derating(current, steps);
+  }
+  DeratingState state;
+  state.published_steps = steps;
+  state.published_level = static_cast<std::uint32_t>(
+      div_ceil(static_cast<std::int64_t>(current.published_level) * static_cast<std::int64_t>(steps),
+               static_cast<std::int64_t>(current.published_steps))
+          .value_or(static_cast<std::int64_t>(steps)));
+  return clamp_derating(state, steps);
 }
 
 // Verifies that the durable store assigned exactly the commit sequence the
@@ -205,12 +234,26 @@ struct ThermalZoneEngine::Impl {
   std::deque<EvaluationResult> recent;
   RecoveryReport recovery;
   ControllerIncarnation incarnation;
+  // What this process remembers about the observation a zone holds. After a
+  // restart every held observation is recovered and therefore unusable, so
+  // nothing of this has to be durable.
+  struct HeldObservation {
+    // The commit that accepted it.
+    StoreRevision revision;
+    CommitSequence commit;
+    // True once a published evaluation has used it. One reading counts once
+    // towards the release of a derating step, however often it is evaluated.
+    bool counted = false;
+  };
+  std::map<std::uint64_t, HeldObservation> held;
   std::atomic<bool> closed{false};
   bool durable = false;
 
-  // Fast pre-check, taken without the state lock so that a closed or read-only
-  // engine is refused cheaply.
+  // Early check, so that a closed or read-only engine is refused before a
+  // request is looked at. close() releases the store under the state lock, so
+  // the store may only be read with that lock held.
   Status require_open_and_writable() const {
+    const std::shared_lock<std::shared_mutex> guard(state_mutex);
     if (closed.load()) {
       return Error(ErrorCode::StoreClosed, "the engine has been closed");
     }
@@ -391,7 +434,9 @@ struct ThermalZoneEngine::Impl {
         }
         next[sink] = sum;
         next_known[sink] = known;
-        if (known && sum != 0) {
+        // An unknown amount is carried on like a known one: the next zone does
+        // not know either what reaches it.
+        if (!known || sum != 0) {
           any_carrier = true;
         }
         if (known) {
@@ -524,6 +569,7 @@ Result<std::unique_ptr<ThermalZoneEngine>> ThermalZoneEngine::open(const EngineO
 bool ThermalZoneEngine::durable() const noexcept { return impl_->durable; }
 
 bool ThermalZoneEngine::holds_writer() const noexcept {
+  const std::shared_lock<std::shared_mutex> guard(impl_->state_mutex);
   return impl_->store != nullptr && impl_->store->holds_writer();
 }
 
@@ -638,9 +684,64 @@ void retain_receipt(WorldState& world, IdempotencyRecord record) {
         return existing.command < value;
       });
   world.receipts.insert(found, record);
+  // The list is ordered by command, which says nothing about age.
   while (world.receipts.size() > kMaxRetainedReceipts) {
-    world.receipts.erase(world.receipts.begin());
+    world.receipts.erase(std::min_element(
+        world.receipts.begin(), world.receipts.end(),
+        [](const IdempotencyRecord& a, const IdempotencyRecord& b) {
+          return a.applied_revision < b.applied_revision;
+        }));
   }
+}
+
+// Phase 2 of a configuration request: everything that can be said about it
+// without knowing the live state. The ceilings come first, before anything is
+// copied or sorted.
+Status validate_request_structure(const ConfigurationRequest& request) {
+  if (request.command.is_zero()) {
+    return Error(ErrorCode::InvalidArgument, "a mutation must carry a command identifier");
+  }
+  if (request.zones.empty()) {
+    return Error(ErrorCode::EmptyConfiguration,
+                 "a configuration must declare at least one zone");
+  }
+  if (!is_within_zone_limit(request.zones.size())) {
+    return Error(ErrorCode::TooManyZones, "the configuration exceeds its zone ceiling")
+        .with("zones", static_cast<std::uint64_t>(request.zones.size()))
+        .with("limit", static_cast<std::uint64_t>(kMaxZones));
+  }
+  if (!is_within_edge_limit(request.coupling.size())) {
+    return Error(ErrorCode::TooManyCouplingEdges, "the coupling graph exceeds its edge ceiling")
+        .with("edges", static_cast<std::uint64_t>(request.coupling.size()))
+        .with("limit", static_cast<std::uint64_t>(kMaxCouplingEdges));
+  }
+  for (const ZoneConfiguration& zone : request.zones) {
+    const Status structural = detail::validate_zone_declaration(zone);
+    if (!structural.ok()) {
+      return structural;
+    }
+  }
+  return Status();
+}
+
+// Phases 5 and 6 of a configuration request. The graph itself is phase 7 and
+// is judged when it is built.
+Status validate_request_values(const ConfigurationRequest& request) {
+  for (const ZoneConfiguration& zone : request.zones) {
+    const Status numeric = detail::validate_zone_numeric(zone);
+    if (!numeric.ok()) {
+      return numeric;
+    }
+  }
+  const Status policy = request.policy.validate();
+  if (!policy.ok()) {
+    return policy;
+  }
+  const Status coupling = detail::validate_coupling_numeric(request.coupling);
+  if (!coupling.ok()) {
+    return coupling;
+  }
+  return detail::validate_identities(request.zones);
 }
 
 }  // namespace
@@ -654,11 +755,11 @@ Result<ConfigurationReceipt> ThermalZoneEngine::apply_configuration(
       return allowed.error();
     }
   }
-  if (request.command.is_zero()) {
-    return Error(ErrorCode::InvalidArgument, "a mutation must carry a command identifier");
+  const Status structure = validate_request_structure(request);
+  if (!structure.ok()) {
+    return structure.error();
   }
-
-  const std::uint64_t fingerprint = configuration_request_fingerprint(request);
+  const std::uint64_t fingerprint = configuration_request_fingerprint(request, false);
   const std::unique_lock<std::shared_mutex> guard(impl.state_mutex);
   {
     const Status allowed = impl.require_open_locked();
@@ -672,7 +773,9 @@ Result<ConfigurationReceipt> ThermalZoneEngine::apply_configuration(
   // retry safe: the caller gets the answer to the request it already made,
   // and nothing is actuated a second time.
   if (const IdempotencyRecord* replay = find_receipt(impl.world, request.command)) {
-    if (replay->fingerprint != fingerprint || replay->kind != CommandKind::ApplyConfiguration) {
+    if (replay->kind != CommandKind::ApplyConfiguration ||
+        (replay->fingerprint != fingerprint &&
+         replay->fingerprint != configuration_request_fingerprint(request, true))) {
       return Error(ErrorCode::IdempotencyConflict,
                    "this command identifier was already used for a different request")
           .with("command", request.command.raw());
@@ -708,6 +811,11 @@ Result<ConfigurationReceipt> ThermalZoneEngine::apply_configuration(
         .with("current", current.raw());
   }
 
+  const Status values = validate_request_values(request);
+  if (!values.ok()) {
+    return values.error();
+  }
+
   // Assign generations. An unchanged declaration keeps its zone generation; a
   // new or edited zone gets a new one, which drops its held evidence.
   const ConfigurationGeneration next_generation = current.next();
@@ -729,8 +837,12 @@ Result<ConfigurationReceipt> ThermalZoneEngine::apply_configuration(
   for (ZoneConfiguration& zone : zones) {
     const ZoneConfiguration* existing = impl.world.configuration.find(zone.id);
     if (existing == nullptr || !same_declaration(*existing, zone)) {
-      zone.generation = existing == nullptr ? ZoneGeneration::first()
-                                            : existing->generation.next();
+      // A handle that is declared again after its zone was removed names a new
+      // definition, and the engine no longer knows the generations the old one
+      // had. None of them was above the configuration generation of its time.
+      zone.generation = existing == nullptr
+                            ? ZoneGeneration::from_value(next_generation.raw())
+                            : existing->generation.next();
     } else {
       zone.generation = existing->generation;
     }
@@ -779,7 +891,7 @@ Result<ConfigurationReceipt> ThermalZoneEngine::apply_configuration(
       state.observation = existing->observation;
       state.recovered = existing->recovered;
     }
-    state.derating = clamp_derating(existing != nullptr ? existing->derating : DeratingState{},
+    state.derating = carry_derating(existing != nullptr ? existing->derating : DeratingState{},
                                     zone.derate_steps);
     next_world.zones.push_back(state);
   }
@@ -811,9 +923,6 @@ Result<ConfigurationReceipt> ThermalZoneEngine::apply_configuration(
   }
 
   impl.world = std::move(next_world);
-  impl.recovery.zone_count = impl.world.configuration.zone_count();
-  impl.recovery.revision = impl.world.fencing.revision;
-  impl.recovery.commit = impl.world.fencing.commit;
 
   ConfigurationReceipt receipt;
   receipt.generation = next_generation;
@@ -943,9 +1052,11 @@ Result<ObservationReceipt> ThermalZoneEngine::ingest_observation(
       return allowed.error();
     }
   }
-  const Status valid = observation.validate();
-  if (!valid.ok()) {
-    return valid.error();
+  // The phases run in their documented order: structure, epoch, generations,
+  // values, identity, sequence.
+  const Status structure = detail::validate_observation_structural(observation);
+  if (!structure.ok()) {
+    return structure.error();
   }
 
   const std::unique_lock<std::shared_mutex> guard(impl.state_mutex);
@@ -956,9 +1067,9 @@ Result<ObservationReceipt> ThermalZoneEngine::ingest_observation(
     }
   }
 
-  if (observation.publisher_epoch.is_zero()) {
-    return Error(ErrorCode::MissingEpoch,
-                 "an observation must carry the epoch it was published under");
+  const Status epoch = detail::validate_observation_epoch(observation);
+  if (!epoch.ok()) {
+    return epoch.error();
   }
   if (observation.publisher_epoch != impl.world.fencing.epoch) {
     return Error(ErrorCode::EpochMismatch,
@@ -968,18 +1079,14 @@ Result<ObservationReceipt> ThermalZoneEngine::ingest_observation(
   }
 
   const ZoneConfiguration* zone = impl.world.configuration.find(observation.zone);
-  if (zone == nullptr) {
-    return Error(ErrorCode::UnknownZone, "the observation names a zone that is not declared")
-        .with("zone", observation.zone.raw());
-  }
-  if (observation.zone_generation < zone->generation) {
+  if (zone != nullptr && observation.zone_generation < zone->generation) {
     return Error(ErrorCode::StaleZoneGeneration,
                  "the observation was taken against a superseded zone definition")
         .with("zone", observation.zone.raw())
         .with("observed_generation", observation.zone_generation.raw())
         .with("current_generation", zone->generation.raw());
   }
-  if (observation.zone_generation > zone->generation) {
+  if (zone != nullptr && observation.zone_generation > zone->generation) {
     return Error(ErrorCode::FutureZoneGeneration,
                  "the observation names a zone generation that does not exist yet")
         .with("zone", observation.zone.raw())
@@ -998,6 +1105,23 @@ Result<ObservationReceipt> ThermalZoneEngine::ingest_observation(
                  "the observation names an evidence generation that does not exist yet")
         .with("observed_generation", observation.evidence_generation.raw())
         .with("current_generation", current_evidence.raw());
+  }
+
+  const Status values = detail::validate_observation_numeric(observation);
+  if (!values.ok()) {
+    return values.error();
+  }
+  const Status identity = detail::validate_observation_identity(observation);
+  if (!identity.ok()) {
+    return identity.error();
+  }
+  if (zone == nullptr) {
+    return Error(ErrorCode::UnknownZone, "the observation names a zone that is not declared")
+        .with("zone", observation.zone.raw());
+  }
+  const Status sequence = detail::validate_observation_sequence(observation);
+  if (!sequence.ok()) {
+    return sequence.error();
   }
 
   const PersistedZoneState* existing = impl.world.find(observation.zone);
@@ -1047,8 +1171,12 @@ Result<ObservationReceipt> ThermalZoneEngine::ingest_observation(
     ObservationReceipt receipt;
     receipt.zone = observation.zone;
     receipt.sequence = existing->observation.sequence;
-    receipt.revision = impl.world.fencing.revision;
-    receipt.commit = impl.world.fencing.commit;
+    // The commit that accepted the observation. For one that an earlier
+    // process accepted it is no longer known; the generation that was
+    // recovered with it is the closest answer.
+    const auto held = impl.held.find(observation.zone.raw());
+    receipt.revision = held != impl.held.end() ? held->second.revision : impl.recovery.revision;
+    receipt.commit = held != impl.held.end() ? held->second.commit : impl.recovery.commit;
     receipt.fingerprint = fingerprint;
     receipt.replayed = true;
     receipt.durable = impl.durable;
@@ -1071,7 +1199,9 @@ Result<ObservationReceipt> ThermalZoneEngine::ingest_observation(
   target->generation = zone->generation;
   target->has_observation = true;
   target->observation = observation;
-  target->recovered = false;
+  // A source that passes on what it read back from a store says so itself. That
+  // is no fresh physical evidence, whoever delivers it.
+  target->recovered = observation.provenance == ProvenanceKind::RecoveredStore;
 
   next_world.fencing.revision = impl.world.fencing.revision.next();
   next_world.fencing.incarnation = impl.incarnation;
@@ -1091,14 +1221,8 @@ Result<ObservationReceipt> ThermalZoneEngine::ingest_observation(
   }
 
   impl.world = std::move(next_world);
-  impl.recovery.observation_count = 0;
-  for (const PersistedZoneState& state : impl.world.zones) {
-    if (state.has_observation) {
-      ++impl.recovery.observation_count;
-    }
-  }
-  impl.recovery.revision = impl.world.fencing.revision;
-  impl.recovery.commit = impl.world.fencing.commit;
+  impl.held[observation.zone.raw()] =
+      Impl::HeldObservation{impl.world.fencing.revision, impl.world.fencing.commit, false};
 
   ObservationReceipt receipt;
   receipt.zone = observation.zone;
@@ -1119,6 +1243,11 @@ Result<EvaluationResult> ThermalZoneEngine::evaluate(const EvaluationRequest& re
   Impl& impl = *impl_;
   if (impl.closed.load()) {
     return Error(ErrorCode::StoreClosed, "the engine has been closed");
+  }
+  if (request.zones.size() > kMaxZonesPerEvaluation) {
+    return Error(ErrorCode::TooManyZones, "the evaluation exceeds its zone ceiling")
+        .with("zones", static_cast<std::uint64_t>(request.zones.size()))
+        .with("limit", static_cast<std::uint64_t>(kMaxZonesPerEvaluation));
   }
   if (request.epoch.is_zero()) {
     return Error(ErrorCode::MissingEpoch, "an evaluation must carry a control-plane epoch");
@@ -1180,10 +1309,6 @@ Result<EvaluationResult> ThermalZoneEngine::evaluate(const EvaluationRequest& re
               .with("zone", zone.raw());
         }
       }
-    }
-    if (selected.size() > kMaxZonesPerEvaluation) {
-      return Error(ErrorCode::TooManyZones, "the evaluation exceeds its zone ceiling")
-          .with("zones", static_cast<std::uint64_t>(selected.size()));
     }
 
     const Configuration& configuration = impl.world.configuration;
@@ -1276,12 +1401,9 @@ Result<EvaluationResult> ThermalZoneEngine::evaluate(const EvaluationRequest& re
       }
 
       if (state.effective_temperature_known) {
-        if (!is_plausible(state.effective_temperature)) {
-          return Error(ErrorCode::InvalidTemperature,
-                       "the effective temperature is not physically plausible")
-              .with("zone", zone_id.raw())
-              .with("millicelsius", state.effective_temperature.value);
-        }
+        // Plausibility is asked of what a caller supplies. A computed value
+        // beyond it is a zone far above its critical threshold, and refusing
+        // it would withhold the answer for every other zone as well.
         state.band = classify(zone->envelope, state.effective_temperature);
         state.band_known = true;
       }
@@ -1311,9 +1433,18 @@ Result<EvaluationResult> ThermalZoneEngine::evaluate(const EvaluationRequest& re
 
       // -- derating with hysteresis -----------------------------------------
       const DeratingState before = impl.derating_for_zone(zone_id);
-      const DeratingOutcome outcome =
+      DeratingOutcome outcome =
           advance_derating(before, zone->envelope, zone->derate_steps, zone->recovery_margin,
                            configuration.policy().release_hold_observations, effective);
+      const auto held = impl.held.find(zone_id.raw());
+      if (held != impl.held.end() && held->second.counted &&
+          (outcome.released || outcome.state.hold_count > before.hold_count)) {
+        // This observation has already counted. Evaluating it again is no
+        // further observation below the release threshold.
+        outcome.state = clamp_derating(before, zone->derate_steps);
+        outcome.released = false;
+        outcome.fraction = derate_fraction(outcome.state.published_level, zone->derate_steps);
+      }
       state.derating_before = before;
       state.derating_after = outcome.state;
       state.instant_derate_level = outcome.instant_level;
@@ -1370,7 +1501,8 @@ Result<EvaluationResult> ThermalZoneEngine::evaluate(const EvaluationRequest& re
                           : ConstraintReason::EvidenceStale);
           break;
       }
-      if (state.unknown_neighbour_count > 0) {
+      // The unknown heat may also reach the zone through a known neighbour.
+      if (state.unknown_neighbour_count > 0 || !state.coupled_heat_known) {
         push_reason(state.reasons, ConstraintReason::NeighbourHeatUnknown);
       }
       if (state.coupled_heat.value > 0) {
@@ -1448,6 +1580,13 @@ Result<EvaluationResult> ThermalZoneEngine::evaluate(const EvaluationRequest& re
 
   {
     const std::lock_guard<std::mutex> cache_guard(impl.cache_mutex);
+    // An identifier names one evaluation. When a caller uses it again, the
+    // later answer is the one it means.
+    impl.recent.erase(std::remove_if(impl.recent.begin(), impl.recent.end(),
+                                     [&result](const EvaluationResult& earlier) {
+                                       return earlier.id() == result.id();
+                                     }),
+                      impl.recent.end());
     impl.recent.push_back(result);
     while (impl.recent.size() > kRecentEvaluationCapacity) {
       impl.recent.pop_front();
@@ -1472,18 +1611,17 @@ Result<EvaluationCommitReceipt> ThermalZoneEngine::commit_evaluation(
   // The evaluation is recovered from this engine's own bounded cache, so a
   // caller can never hand in a fabricated derating outcome.
   EvaluationResult evaluation;
+  bool produced = false;
   {
     const std::lock_guard<std::mutex> cache_guard(impl.cache_mutex);
     const auto found = std::find_if(impl.recent.begin(), impl.recent.end(),
                                     [&request](const EvaluationResult& candidate) {
                                       return candidate.id() == request.evaluation;
                                     });
-    if (found == impl.recent.end()) {
-      return Error(ErrorCode::UnknownCommand,
-                   "the evaluation identifier was not produced by this engine")
-          .with("evaluation", request.evaluation.raw());
+    produced = found != impl.recent.end();
+    if (produced) {
+      evaluation = *found;
     }
-    evaluation = *found;
   }
 
   const std::uint64_t fingerprint = evaluation_commit_fingerprint(evaluation, request);
@@ -1495,7 +1633,10 @@ Result<EvaluationCommitReceipt> ThermalZoneEngine::commit_evaluation(
     }
   }
 
-  if (const IdempotencyRecord* replay = find_receipt(impl.world, request.command)) {
+  // Without the evaluation the request cannot be compared with the one the
+  // command was used for, so it is not recognised as a retry.
+  const IdempotencyRecord* replay = find_receipt(impl.world, request.command);
+  if (replay != nullptr && produced) {
     if (replay->fingerprint != fingerprint || replay->kind != CommandKind::CommitEvaluation) {
       return Error(ErrorCode::IdempotencyConflict,
                    "this command identifier was already used for a different request")
@@ -1530,6 +1671,22 @@ Result<EvaluationCommitReceipt> ThermalZoneEngine::commit_evaluation(
     return Error(ErrorCode::StaleEvaluation,
                  "the evaluation names a state that does not exist yet")
         .with("evaluation_revision", request.basis_revision.raw())
+        .with("current_revision", impl.world.fencing.revision.raw());
+  }
+
+  if (!produced) {
+    return Error(ErrorCode::UnknownCommand,
+                 "the evaluation identifier was not produced by this engine")
+        .with("evaluation", request.evaluation.raw());
+  }
+  // The request only repeats what the caller believes. What counts is the state
+  // the evaluation was really computed against.
+  if (evaluation.configuration_generation() != impl.world.configuration.generation() ||
+      evaluation.evidence_generation() != impl.world.configuration.evidence_generation() ||
+      evaluation.basis_revision() != impl.world.fencing.revision) {
+    return Error(ErrorCode::StaleEvaluation,
+                 "the state moved on after the evaluation was computed")
+        .with("evaluation_revision", evaluation.basis_revision().raw())
         .with("current_revision", impl.world.fencing.revision.raw());
   }
 
@@ -1573,6 +1730,12 @@ Result<EvaluationCommitReceipt> ThermalZoneEngine::commit_evaluation(
   }
 
   impl.world = std::move(next_world);
+  for (const ZoneThermalState& state : evaluation.zones()) {
+    const auto held = impl.held.find(state.zone.raw());
+    if (held != impl.held.end() && state.effective_temperature_known) {
+      held->second.counted = true;
+    }
+  }
 
   EvaluationCommitReceipt receipt;
   receipt.evaluation = request.evaluation;
